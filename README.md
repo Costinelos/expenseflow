@@ -1,4 +1,4 @@
-# ExpenseFlow — Enterprise Expense Management Backend API
+# ExpenseFlow — Internal Expense Management Backend API
 
 ![CI](https://github.com/Costinelos/expenseflow/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/Python-3.12-blue)
@@ -7,7 +7,7 @@
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791)
 ![Docker](https://img.shields.io/badge/Docker-Ready-2496ED)
 
-**ExpenseFlow** is a production-ready internal expense reimbursement and approval REST API built with **Django 5**, **Django REST Framework**, **SimpleJWT**, **Celery**, **Redis**, and **PostgreSQL**. It implements a multi-step approval state machine backed by **RBAC** (Role-Based Access Control) and **ABAC** (Attribute-Based Access Control), structured JSON logging with request correlation IDs, persistent database audit trails, asynchronous notifications, and automated CI/CD.
+**ExpenseFlow** is a modular backend REST API for internal expense tracking and approval workflows, built with **Django 5**, **Django REST Framework**, **SimpleJWT**, **Celery**, **Redis**, and **PostgreSQL**. It implements role-based access control (**RBAC**) with attribute checks (ownership, expense status, and manager approval limits), request correlation logging, database audit history, asynchronous email notifications, and automated CI testing.
 
 ---
 
@@ -16,7 +16,7 @@
 - [Core Features](#core-features)
 - [Tech Stack](#tech-stack)
 - [Architecture & Workflow](#architecture--workflow)
-- [Access Control Matrix (RBAC & ABAC)](#access-control-matrix-rbac--abac)
+- [Access Control Matrix (RBAC & Attribute Rules)](#access-control-matrix-rbac--attribute-rules)
 - [API Endpoints Reference](#api-endpoints-reference)
 - [Quick Start](#quick-start)
   - [1. Docker Compose (Recommended)](#1-docker-compose-recommended)
@@ -30,14 +30,14 @@
 
 ## Core Features
 
-- **JWT Authentication & Session Hardening:** Custom UUID-based `User` model with short-lived access tokens (`15 min`), rotating refresh tokens (`7 days`), token blacklisting on logout, and endpoint throttling.
-- **Hybrid RBAC + ABAC Authorization:** Role permissions (`employee`, `manager`, `finance`, `admin`) combined with attribute rules (ownership, expense status, self-approval prevention, and manager `approval_limit` thresholds).
+- **JWT Authentication & Session Security:** Custom UUID-based `User` model with short-lived access tokens (`15 min`), rotating refresh tokens (`7 days`), and token blacklisting on logout.
+- **Role-Based & Attribute-Aware Permissions:** Distinct roles (`employee`, `manager`, `finance`, `admin`) combined with object-level checks (ownership, draft-only edits, self-approval prevention, and manager `approval_limit` enforcement).
 - **Controlled Approval Workflow:** Enforced state transitions (`DRAFT` $\rightarrow$ `SUBMITTED` $\rightarrow$ `APPROVED` / `REJECTED`) with edit/delete locks on finalized expenses and mandatory rejection reasons.
-- **Receipt Upload & Validation:** Strict server-side file extension and size validation for attached expense receipts.
-- **Financial Reporting & CSV Export:** Aggregated expenditure analytics by currency, status, category, and month (`GET /api/reports/summary/`), plus downloadable CSV exports (`GET /api/expenses/export-csv/`).
-- **Dual Observability & Audit Trail:**
+- **Receipt Upload & Validation:** Server-side file extension and size validation for attached expense receipts.
+- **Financial Reporting & CSV Export:** Aggregated expenditure analytics by status, category, and month (`GET /api/reports/summary/`), plus downloadable CSV exports (`GET /api/expenses/export-csv/`).
+- **Observability & Audit Trail:**
   - *Operational Logs:* `RequestIDMiddleware` injecting `X-Request-ID` headers across HTTP requests and Celery tasks with automatic masking of sensitive keys (`password`, `token`, `secret`, `authorization`).
-  - *Audit Trail:* Immutable database change history powered by `django-simple-history` exposed via `GET /api/expenses/{id}/history/`.
+  - *Audit Trail:* Database change history powered by `django-simple-history` exposed via `GET /api/expenses/{id}/history/`.
 - **Asynchronous Processing:** Celery + Redis worker handling post-approval/rejection email notifications dispatched safely via `transaction.on_commit`.
 - **Interactive OpenAPI Documentation:** Auto-generated Swagger UI (`/api/docs/`) and ReDoc (`/api/redoc/`) via `drf-spectacular`.
 
@@ -51,7 +51,7 @@
 | **REST API & Docs** | Django REST Framework, `drf-spectacular`, `django-filter` | Serialization, ViewSets, filtering, pagination, OpenAPI 3 / Swagger |
 | **Authentication** | `djangorestframework-simplejwt` | Stateless JWT auth with refresh rotation & token blacklisting |
 | **Database** | PostgreSQL 16 | Relational persistence, constraints, transactions |
-| **Async & Broker** | Celery, Redis 7 | Background email notifications & task retries |
+| **Async & Broker** | Celery, Redis 7 | Background email notifications |
 | **Audit & Logging** | `django-simple-history`, custom JSON/RequestID middleware | Database history tracking & structured request tracing |
 | **Containers & CI** | Docker (multi-stage), Docker Compose, GitHub Actions | Reproducible environments, health checks, automated test pipeline |
 
@@ -64,7 +64,7 @@
 ```mermaid
 flowchart LR
     Client[Client / Swagger UI] -->|HTTP + X-Request-ID| Web[Django REST API / Gunicorn]
-    Web --> Auth[SimpleJWT + RBAC/ABAC]
+    Web --> Auth[SimpleJWT + Permissions]
     Web --> DB[(PostgreSQL 16)]
     Web -->|transaction.on_commit| Redis[(Redis 7 Broker)]
     Redis --> Worker[Celery Worker]
@@ -86,7 +86,7 @@ stateDiagram-v2
 
 ---
 
-## Access Control Matrix (RBAC & ABAC)
+## Access Control Matrix (RBAC & Attribute Rules)
 
 | Capability / Endpoint | `employee` | `manager` | `finance` | `admin` |
 | :--- | :---: | :---: | :---: | :---: |
@@ -205,7 +205,7 @@ expenseflow/
 │   ├── celery.py                # Celery application configuration
 │   └── urls.py                  # Root URL routing & OpenAPI schema endpoints
 ├── docker/
-│   └── Dockerfile               # Multi-stage production Dockerfile (non-root user)
+│   └── Dockerfile               # Multi-stage Dockerfile (non-root user)
 ├── .github/workflows/
 │   └── ci.yml                   # Automated GitHub Actions test & check pipeline
 ├── requirements/                # Split dependencies (base.txt, dev.txt, prod.txt)
@@ -217,17 +217,17 @@ expenseflow/
 
 ## Engineering & Security Decisions
 
-1. **Separated Read Selectors & Thin Views:** Complex database aggregations (`apps/reports/selectors.py`) are decoupled from HTTP request/response handling so queries stay reusable, testable, and free of N+1 bottlenecks.
+1. **Separated Read Selectors:** Complex database aggregations (`apps/reports/selectors.py`) are decoupled from HTTP views so reporting queries stay reusable and easy to test.
 2. **IDOR Prevention (`404` over `403`):** `ExpenseViewSet.get_queryset()` scopes records by user visibility at the ORM level before object lookup. Unauthorized requests for another employee's expense receive `404 Not Found` instead of `403 Forbidden`, preventing resource enumeration.
 3. **Transactional Outbox Safety (`transaction.on_commit`):** Celery tasks (`notify_expense_decision`) are enqueued strictly inside `transaction.on_commit` callbacks with the HTTP `X-Request-ID` propagated, guaranteeing workers never execute against uncommitted transactions and logs remain traceable end-to-end.
-4. **Operational Logging vs. Compliance Audit Trail:** Ephemeral structured logs (with sensitive field redaction) are kept separate from persistent database history (`django-simple-history`), ensuring full traceability of who approved, rejected, or modified any expense.
-5. **Container & Secret Hygiene:** Multi-stage Docker builds run under a non-root `app` user, environment variables are strictly externalized (`.env` excluded from Git), and settings are split cleanly across `dev`, `test`, and `prod`.
+4. **Operational Logging vs. Audit Trail:** Ephemeral structured logs (with sensitive field redaction) are kept separate from persistent database history (`django-simple-history`), ensuring traceability of who approved, rejected, or modified any expense.
+5. **Container & Secret Hygiene:** Multi-stage Docker builds run under a non-root `app` user, environment variables are externalized (`.env` excluded from Git), and settings are split cleanly across `dev`, `test`, and `prod`.
 
 ---
 
 ## Roadmap
 
+- [ ] Extract business workflow transitions into a dedicated `services.py` layer with `select_for_update()` locking
 - [ ] Add `PAID` settlement transition (`POST /api/expenses/{id}/pay/`) for the `finance` role
-- [ ] Department-level budget caps and multi-tier approval chains
-- [ ] Signed HMAC-SHA256 outbound webhooks for ERP/accounting integration
-- [ ] Cloud object storage (`django-storages` + S3/MinIO) for production receipt attachments
+- [ ] Configure DRF endpoint throttling for login brute-force protection
+- [ ] Expand unit & integration test coverage across edge cases
