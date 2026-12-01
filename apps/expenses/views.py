@@ -1,4 +1,5 @@
-import csv
+﻿import csv
+from django.db import transaction
 from django.db.models import Count, Sum
 from django.http import HttpResponse
 from django.utils import timezone
@@ -7,13 +8,12 @@ from rest_framework import filters, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
-from django.db import transaction
-from .tasks import notify_expense_decision
 
 from .filters import ExpenseFilter
 from .models import Expense, ExpenseCategory
 from .permissions import IsManagerOrAdmin
 from .serializers import ExpenseCategorySerializer, ExpenseSerializer
+from .tasks import notify_expense_decision
 
 
 class ExpenseCategoryViewSet(viewsets.ModelViewSet):
@@ -41,8 +41,9 @@ class ExpenseViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
+        role = (getattr(user, "role", None) or "").lower()
         if (
-            getattr(user, "role", None) in ["ADMIN", "MANAGER"]
+            role in ["admin", "manager", "finance"]
             or user.is_staff
             or user.is_superuser
         ):
@@ -104,8 +105,9 @@ class ExpenseViewSet(viewsets.ModelViewSet):
             )
 
         user = request.user
+        role = (getattr(user, "role", None) or "").lower()
         if (
-            getattr(user, "role", None) == "MANAGER"
+            role == "manager"
             and not user.is_superuser
             and getattr(user, "approval_limit", None) is not None
             and expense.amount > user.approval_limit
@@ -155,6 +157,7 @@ class ExpenseViewSet(viewsets.ModelViewSet):
         expense.approved_at = timezone.now()
         expense.rejection_reason = rejection_reason
         expense.save()
+
         request_id = getattr(request, "request_id", None)
         transaction.on_commit(
             lambda: notify_expense_decision.delay(
@@ -166,6 +169,26 @@ class ExpenseViewSet(viewsets.ModelViewSet):
 
         serializer = self.get_serializer(expense)
         return Response(serializer.data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["get"], url_path="history")
+    def history(self, request, pk=None):
+        expense = self.get_object()
+        records = expense.history.select_related("history_user").order_by("-history_date")
+
+        data = [
+            {
+                "history_id": record.history_id,
+                "history_date": record.history_date,
+                "history_type": record.history_type,
+                "changed_by": record.history_user.email if record.history_user else None,
+                "status": record.status,
+                "amount": str(record.amount),
+                "currency": record.currency,
+                "rejection_reason": record.rejection_reason,
+            }
+            for record in records
+        ]
+        return Response(data, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=["get"], url_path="summary")
     def summary(self, request):
