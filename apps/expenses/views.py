@@ -1,19 +1,25 @@
 ﻿import csv
-from django.db import transaction
 from django.db.models import Count, Sum
 from django.http import HttpResponse
-from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, permissions, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
+from .exceptions import ExpenseDomainError
 from .filters import ExpenseFilter
-from .models import Expense, ExpenseCategory
+from .models import ExpenseCategory
 from .permissions import IsManagerOrAdmin
+from .policies import can_edit_or_delete
+from .selectors import get_visible_expenses
 from .serializers import ExpenseCategorySerializer, ExpenseSerializer
-from .tasks import notify_expense_decision
+from .services import (
+    approve_expense,
+    reimburse_expense,
+    reject_expense,
+    submit_expense,
+)
 
 
 class ExpenseCategoryViewSet(viewsets.ModelViewSet):
@@ -40,55 +46,31 @@ class ExpenseViewSet(viewsets.ModelViewSet):
     ordering = ["-expense_date"]
 
     def get_queryset(self):
-        user = self.request.user
-        role = (getattr(user, "role", None) or "").lower()
-        if (
-            role in ["admin", "manager", "finance"]
-            or user.is_staff
-            or user.is_superuser
-        ):
-            return Expense.objects.all()
-        return Expense.objects.filter(user=user)
+        return get_visible_expenses(self.request.user)
 
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)
 
     def perform_update(self, serializer):
         instance = self.get_object()
-        if instance.status in [Expense.Status.APPROVED, Expense.Status.REJECTED]:
-            raise ValidationError(
-                {"error": "Cannot modify an expense that has already been approved or rejected."}
-            )
+        if not can_edit_or_delete(self.request.user, instance):
+            raise ValidationError({"error": "Only the owner can modify an expense while it is in DRAFT status."})
         serializer.save()
 
     def perform_destroy(self, instance):
-        if instance.status in [Expense.Status.APPROVED, Expense.Status.REJECTED]:
-            raise ValidationError(
-                {"error": "Cannot delete an expense that has already been approved or rejected."}
-            )
+        if not can_edit_or_delete(self.request.user, instance):
+            raise ValidationError({"error": "Only the owner can delete an expense while it is in DRAFT status."})
         instance.delete()
 
     @action(detail=True, methods=["post"], url_path="submit")
     def submit(self, request, pk=None):
         expense = self.get_object()
+        try:
+            expense = submit_expense(actor=request.user, expense_id=expense.id)
+        except ExpenseDomainError as exc:
+            return Response({"error": exc.message}, status=exc.status_code)
 
-        if expense.user != request.user:
-            return Response(
-                {"error": "You can only submit your own expenses."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
-
-        if expense.status != Expense.Status.DRAFT:
-            return Response(
-                {"error": f"Only DRAFT expenses can be submitted. Current status: '{expense.status}'."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        expense.status = Expense.Status.SUBMITTED
-        expense.save()
-
-        serializer = self.get_serializer(expense)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        return Response(self.get_serializer(expense).data, status=status.HTTP_200_OK)
 
     @action(
         detail=True,
@@ -98,44 +80,17 @@ class ExpenseViewSet(viewsets.ModelViewSet):
     )
     def approve(self, request, pk=None):
         expense = self.get_object()
-        if expense.status != Expense.Status.SUBMITTED:
-            return Response(
-                {"error": f"Only SUBMITTED expenses can be approved. Current status: '{expense.status}'."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        user = request.user
-        role = (getattr(user, "role", None) or "").lower()
-        if (
-            role == "manager"
-            and not user.is_superuser
-            and getattr(user, "approval_limit", None) is not None
-            and expense.amount > user.approval_limit
-        ):
-            return Response(
-                {
-                    "error": f"Expense amount ({expense.amount} {expense.currency}) exceeds your approval limit ({user.approval_limit})."
-                },
-                status=status.HTTP_403_FORBIDDEN,
-            )
-
-        expense.status = Expense.Status.APPROVED
-        expense.approved_by = request.user
-        expense.approved_at = timezone.now()
-        expense.rejection_reason = ""
-        expense.save()
-
         request_id = getattr(request, "request_id", None)
-        transaction.on_commit(
-            lambda: notify_expense_decision.delay(
-                str(expense.id),
-                Expense.Status.APPROVED,
-                request_id,
+        try:
+            expense = approve_expense(
+                actor=request.user,
+                expense_id=expense.id,
+                request_id=request_id,
             )
-        )
+        except ExpenseDomainError as exc:
+            return Response({"error": exc.message}, status=exc.status_code)
 
-        serializer = self.get_serializer(expense)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        return Response(self.get_serializer(expense).data, status=status.HTTP_200_OK)
 
     @action(
         detail=True,
@@ -145,30 +100,29 @@ class ExpenseViewSet(viewsets.ModelViewSet):
     )
     def reject(self, request, pk=None):
         expense = self.get_object()
-        rejection_reason = request.data.get("rejection_reason", "").strip()
-        if not rejection_reason:
-            return Response(
-                {"error": "A rejection reason is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        expense.status = Expense.Status.REJECTED
-        expense.approved_by = request.user
-        expense.approved_at = timezone.now()
-        expense.rejection_reason = rejection_reason
-        expense.save()
-
         request_id = getattr(request, "request_id", None)
-        transaction.on_commit(
-            lambda: notify_expense_decision.delay(
-                str(expense.id),
-                Expense.Status.REJECTED,
-                request_id,
+        rejection_reason = request.data.get("rejection_reason", "")
+        try:
+            expense = reject_expense(
+                actor=request.user,
+                expense_id=expense.id,
+                rejection_reason=rejection_reason,
+                request_id=request_id,
             )
-        )
+        except ExpenseDomainError as exc:
+            return Response({"error": exc.message}, status=exc.status_code)
 
-        serializer = self.get_serializer(expense)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        return Response(self.get_serializer(expense).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="reimburse")
+    def reimburse(self, request, pk=None):
+        expense = self.get_object()
+        try:
+            expense = reimburse_expense(actor=request.user, expense_id=expense.id)
+        except ExpenseDomainError as exc:
+            return Response({"error": exc.message}, status=exc.status_code)
+
+        return Response(self.get_serializer(expense).data, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["get"], url_path="history")
     def history(self, request, pk=None):
@@ -263,3 +217,4 @@ class ExpenseViewSet(viewsets.ModelViewSet):
             ])
 
         return response
+
